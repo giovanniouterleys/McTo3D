@@ -14,6 +14,9 @@
     import com.mojang.brigadier.arguments.IntegerArgumentType;
     import com.mojang.brigadier.arguments.StringArgumentType;
     import fr.outerleys.giovanni.mcto3dFabric.Mcto3dFabric;
+    import fr.outerleys.giovanni.mcto3dFabric.client.ams.AmsCommand;
+    import fr.outerleys.giovanni.mcto3dFabric.client.gui.studio.StudioScreen;
+    import fr.outerleys.giovanni.mcto3dFabric.client.utils.ImportService;
     import fr.outerleys.giovanni.mcto3dFabric.client.event.KeyInputHandler;
     import fr.outerleys.giovanni.mcto3dFabric.client.gui.ExportOverlay;
     import fr.outerleys.giovanni.mcto3dFabric.client.render.ImportRenderer;
@@ -45,6 +48,9 @@
         public void onInitializeClient() {
             ImportRenderer.register(); // Important: Registers the hologram renderer
             KeyInputHandler.register();
+            AmsCommand.register(); // /export3mf : colored 3MF export (AMS), presets, dollhouse
+            StudioScreen.register(); // McTo3D Studio menu: key M or /mcto3d
+            ImportService.register(); // measures the block palette from the textures at startup
 
             // 0. REGISTER OVERLAY (LOADING BAR)
             HudRenderCallback.EVENT.register(new ExportOverlay());
@@ -202,130 +208,33 @@
             ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) -> {
 
 // --- COMMAND: IMPORT 3D ---
+                // size = largest side of the model in blocks (the model is resized, put on the ground and centered)
                 dispatcher.register(ClientCommandManager.literal("import3d")
                         // Subcommand 1: Local File Import
                         .then(ClientCommandManager.argument("filename", StringArgumentType.string())
-                                .then(ClientCommandManager.argument("scale", FloatArgumentType.floatArg())
+                                .then(ClientCommandManager.argument("size", FloatArgumentType.floatArg(2f, Voxelizer.MAX_SIZE))
                                         .executes(context -> {
                                             String filename = StringArgumentType.getString(context, "filename");
-                                            float scale = FloatArgumentType.getFloat(context, "scale");
+                                            float size = FloatArgumentType.getFloat(context, "size");
                                             var player = context.getSource().getPlayer();
+                                            CommandLogger.log(player.getName().getString(), "/import3d " + filename + " " + size);
 
-                                            // LOGGING: Track local import usage
-                                            CommandLogger.log(player.getName().getString(), "/import3d " + filename + " " + scale);
-
-                                            // Append .obj extension if the user forgot it
-                                            if (!filename.endsWith(".obj")) filename += ".obj";
+                                            if (!filename.toLowerCase(java.util.Locale.ROOT).endsWith(".obj")) filename += ".obj";
                                             File file = new File(FabricLoader.getInstance().getGameDir().toFile(), "imports/" + filename);
-
-                                            if (file.exists()) {
-                                                context.getSource().sendFeedback(Text.literal("§eLoading and Voxelizing... (Scale: " + scale + ")"));
-
-                                                // Start Voxelization process
-                                                var voxels = Voxelizer.loadAndVoxelize(file, scale);
-
-                                                if (voxels.isEmpty()) {
-                                                    context.getSource().sendError(Text.literal("§cNo blocks generated. Try increasing the Scale!"));
-                                                } else {
-                                                    ImportManager.currentVoxels = voxels;
-                                                    ImportManager.isActive = true;
-                                                    // Reset placement settings for a fresh import
-                                                    ImportManager.rotationSteps = 0;
-                                                    ImportManager.distance = 5.0;
-
-                                                    context.getSource().sendFeedback(Text.literal("§aModel loaded! (" + voxels.size() + " blocks)"));
-                                                    context.getSource().sendFeedback(Text.literal("§7Use /place3d or /print3d to confirm, Arrow Keys to rotate/move."));
-                                                }
-                                            } else {
-                                                context.getSource().sendError(Text.literal("§cFile not found in /run/imports/"));
-                                            }
+                                            ImportService.importFile(player, file, size);
                                             return 1;
                                         })))
 
                         // Subcommand 2: AI Generation
                         .then(ClientCommandManager.literal("ai")
-                                .then(ClientCommandManager.argument("scale", FloatArgumentType.floatArg())
+                                .then(ClientCommandManager.argument("size", FloatArgumentType.floatArg(2f, Voxelizer.MAX_SIZE))
                                         .then(ClientCommandManager.argument("prompt", StringArgumentType.greedyString())
                                                 .executes(context -> {
-                                                    float scale = FloatArgumentType.getFloat(context, "scale");
+                                                    float size = FloatArgumentType.getFloat(context, "size");
                                                     String prompt = StringArgumentType.getString(context, "prompt");
                                                     var player = context.getSource().getPlayer();
-
-                                                    // LOGGING: Track AI prompts
-                                                    CommandLogger.log(player.getName().getString(), "/import3d ai " + scale + " " + prompt);
-
-                                                    player.sendMessage(Text.literal("§dGenerating AI Model: " + prompt + "..."), false);
-
-                                                    // ASYNC GENERATION with Robust Error Handling
-                                                    TrellisClient.generate3DModel(prompt)
-                                                            .thenAccept(base64 -> {
-                                                                try {
-                                                                    // PRE-CHECK: Did the API return an empty string due to a safety filter?
-                                                                    if (base64 == null || base64.trim().isEmpty() || base64.length() < 50) {
-                                                                        throw new IllegalArgumentException("Received empty or invalid data from API. The AI likely blocked your prompt for safety reasons.");
-                                                                    }
-
-                                                                    // 1. Prepare directories
-                                                                    File importsDir = new File(FabricLoader.getInstance().getGameDir().toFile(), "imports");
-                                                                    if (!importsDir.exists()) importsDir.mkdirs();
-
-                                                                    String safeName = prompt.replaceAll("[^a-zA-Z0-9]", "_");
-                                                                    if (safeName.length() > 15) safeName = safeName.substring(0, 15);
-                                                                    File outputFile = new File(importsDir, "ai_" + safeName + ".obj");
-
-                                                                    // 2. Convert GLB (Base64) to OBJ
-                                                                    GlbConverter.convertGlbToObj(base64, outputFile);
-
-                                                                    // 3. Return to Main Thread for Voxelization
-                                                                    MinecraftClient.getInstance().execute(() -> {
-                                                                        player.sendMessage(Text.literal("§aModel received! Voxelizing..."), false);
-
-                                                                        var voxels = Voxelizer.loadAndVoxelize(outputFile, scale);
-
-                                                                        if (!voxels.isEmpty()) {
-                                                                            ImportManager.currentVoxels = voxels;
-                                                                            ImportManager.isActive = true;
-                                                                            ImportManager.rotationSteps = 0;
-                                                                            ImportManager.distance = 5.0;
-                                                                            player.sendMessage(Text.literal("§bObject ready! Use Arrows to adjust, /print3d to build."), false);
-                                                                        } else {
-                                                                            player.sendMessage(Text.literal("§cObject empty. Scale might be too small?"), false);
-                                                                        }
-                                                                    });
-
-                                                                } catch (Exception e) {
-                                                                    e.printStackTrace();
-
-                                                                    // Custom error message generation to prevent "null" outputs
-                                                                    String errorMsg = e.getMessage();
-                                                                    if (e instanceof java.nio.BufferUnderflowException || errorMsg == null) {
-                                                                        errorMsg = "API returned an empty 3D file (Safety filter triggered or generation failed).";
-                                                                    }
-
-                                                                    final String finalErrorMsg = errorMsg;
-
-                                                                    // Report conversion errors safely to the user
-                                                                    MinecraftClient.getInstance().execute(() ->
-                                                                            player.sendMessage(Text.literal("§cConversion Error: " + finalErrorMsg), false)
-                                                                    );
-                                                                }
-                                                            })
-                                                            .exceptionally(ex -> {
-                                                                // CATCH TRELLIS/NETWORK ERRORS (401, 403, Timeouts)
-                                                                Throwable cause = ex.getCause(); // Unwrap the CompletionException
-                                                                String msg = cause != null ? cause.getMessage() : ex.getMessage();
-
-                                                                System.err.println("AI Generation Failed: " + msg);
-                                                                CommandLogger.log(player.getName().getString(), msg);
-                                                                        MinecraftClient.getInstance().execute(() -> {
-                                                                    player.sendMessage(Text.literal("§cAI Failed: " + msg), false);
-                                                                    if (msg.contains("401") || msg.contains("403")) {
-                                                                        player.sendMessage(Text.literal("§7Check your API Key with /mcto3d apikey"), false);
-                                                                    }
-                                                                });
-                                                                return null;
-                                                            });
-
+                                                    CommandLogger.log(player.getName().getString(), "/import3d ai " + size + " " + prompt);
+                                                    ImportService.importAi(player, prompt, size);
                                                     return 1;
                                                 })))));
                 // --- COMMAND: PLACE BLOCKS (CONFIRM) ---
