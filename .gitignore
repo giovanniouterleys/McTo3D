@@ -13,3 +13,4 @@ run/
 # SECRETS
 mcto3d_secrets.json
 config/mcto3d_secrets.json
+/bin

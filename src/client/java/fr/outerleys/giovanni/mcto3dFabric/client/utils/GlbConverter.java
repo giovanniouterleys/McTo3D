@@ -11,183 +11,375 @@
 package fr.outerleys.giovanni.mcto3dFabric.client.utils;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileOutputStream;
-import java.io.FileWriter;
 import java.io.IOException;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 
+/**
+ * Converts a binary glTF (.glb) received as Base64 (NVIDIA Trellis) into an OBJ + MTL + texture.
+ *
+ * Fixes compared to v0.2.1:
+ *  - Numbers are always written with a dot (Locale.ROOT). Before, on a French/German/Spanish/...
+ *    system, the OBJ contained "0,123", the Voxelizer could not read it and every AI model came out empty.
+ *  - "byteOffset" is optional in glTF (default 0): no more NullPointerException when it is missing.
+ *  - Supports accessor offsets, interleaved buffers (byteStride), 8/16/32-bit indices,
+ *    non-indexed primitives and quantized UVs.
+ *  - Exports every mesh / primitive of the file, not only the first one.
+ *  - The texture format is detected from its bytes if "mimeType" is missing.
+ */
 public class GlbConverter {
 
+    private static final int GLB_MAGIC = 0x46546C67;  // "glTF"
+    private static final int CHUNK_JSON = 0x4E4F534A; // "JSON"
+    private static final int CHUNK_BIN = 0x004E4942;  // "BIN\0"
+
+    private static final int TYPE_BYTE = 5120;
+    private static final int TYPE_UNSIGNED_BYTE = 5121;
+    private static final int TYPE_SHORT = 5122;
+    private static final int TYPE_UNSIGNED_SHORT = 5123;
+    private static final int TYPE_UNSIGNED_INT = 5125;
+    private static final int TYPE_FLOAT = 5126;
+
+    private static final int MODE_TRIANGLES = 4;
+
     public static File convertGlbToObj(String base64Glb, File outputObjFile) throws Exception {
-        byte[] glbBytes = Base64.getDecoder().decode(base64Glb);
+        byte[] glbBytes = Base64.getDecoder().decode(base64Glb.trim());
         ByteBuffer buffer = ByteBuffer.wrap(glbBytes).order(ByteOrder.LITTLE_ENDIAN);
 
+        if (glbBytes.length < 20) throw new IOException("The API returned a file that is too small to be a 3D model.");
+
         // --- 1. GLB Header ---
-        if (buffer.getInt() != 0x46546C67) throw new IOException("Invalid GLB header");
+        if (buffer.getInt() != GLB_MAGIC) throw new IOException("Invalid GLB header (the API did not return a 3D model).");
         buffer.getInt(); // Version
-        buffer.getInt(); // Length
+        buffer.getInt(); // Total length
 
         // --- 2. JSON Chunk ---
         int jsonChunkLength = buffer.getInt();
-        if (buffer.getInt() != 0x4E4F534A) throw new IOException("Error reading JSON Chunk");
-
+        if (buffer.getInt() != CHUNK_JSON) throw new IOException("Error reading the JSON chunk of the GLB.");
         byte[] jsonBytes = new byte[jsonChunkLength];
         buffer.get(jsonBytes);
-        String jsonStr = new String(jsonBytes, StandardCharsets.UTF_8);
-        JsonObject gltf = new Gson().fromJson(jsonStr, JsonObject.class);
+        JsonObject gltf = new Gson().fromJson(new String(jsonBytes, StandardCharsets.UTF_8), JsonObject.class);
+
+        rejectUnsupportedExtensions(gltf);
 
         // --- 3. Binary Chunk ---
+        if (buffer.remaining() < 8) throw new IOException("The GLB has no binary data (empty model).");
         int binChunkLength = buffer.getInt();
-        if (buffer.getInt() != 0x004E4942) throw new IOException("Error reading Binary Chunk");
+        if (buffer.getInt() != CHUNK_BIN) throw new IOException("Error reading the binary chunk of the GLB.");
         int binStart = buffer.position();
+        if (binStart + binChunkLength > glbBytes.length) throw new IOException("The GLB is truncated.");
 
-        // --- 4. Image Extraction (Texture) ---
+        String baseName = stripExtension(outputObjFile.getName());
+        File outDir = outputObjFile.getAbsoluteFile().getParentFile();
+
+        // --- 4. Texture (first image) ---
         String textureFilename = null;
-        if (gltf.has("images") && gltf.getAsJsonArray("images").size() > 0) {
-            JsonObject imageJson = gltf.getAsJsonArray("images").get(0).getAsJsonObject();
-            int bufferViewIdx = imageJson.get("bufferView").getAsInt();
-            String mimeType = imageJson.get("mimeType").getAsString(); // e.g., image/jpeg or image/png
+        JsonArray images = gltf.has("images") ? gltf.getAsJsonArray("images") : null;
+        if (images != null && images.size() > 0) {
+            JsonObject imageJson = images.get(0).getAsJsonObject();
+            if (imageJson.has("bufferView")) {
+                byte[] imageBytes = readBufferView(gltf, glbBytes, binStart, imageJson.get("bufferView").getAsInt());
+                String mimeType = imageJson.has("mimeType") ? imageJson.get("mimeType").getAsString() : "";
+                String ext = detectImageExtension(mimeType, imageBytes);
 
-            String ext = mimeType.contains("png") ? ".png" : ".jpg";
-            textureFilename = outputObjFile.getName().replace(".obj", ext);
-            File textureFile = new File(outputObjFile.getParent(), textureFilename);
-
-            // Extract image bytes
-            byte[] imageBytes = extractBufferView(gltf, buffer, binStart, bufferViewIdx);
-            try (FileOutputStream fos = new FileOutputStream(textureFile)) {
-                fos.write(imageBytes);
+                textureFilename = baseName + ext;
+                deleteOldTextures(outDir, baseName); // avoid loading a stale .png when the new one is .jpg
+                try (FileOutputStream fos = new FileOutputStream(new File(outDir, textureFilename))) {
+                    fos.write(imageBytes);
+                }
+                System.out.println("[McTo3D] Texture extracted: " + textureFilename);
             }
-            System.out.println("Texture extracted: " + textureFilename);
         }
 
-        // --- 5. Geometry Extraction ---
-        JsonObject mesh = gltf.getAsJsonArray("meshes").get(0).getAsJsonObject();
-        JsonObject primitive = mesh.getAsJsonArray("primitives").get(0).getAsJsonObject();
-
-        int posIdx = primitive.getAsJsonObject("attributes").get("POSITION").getAsInt();
-        List<float[]> vertices = extractVec3(gltf, buffer, binStart, posIdx);
-
-        int indicesIdx = primitive.get("indices").getAsInt();
-        List<int[]> faces = extractIndices(gltf, buffer, binStart, indicesIdx);
-
-        // Extract UVs (Texture Coordinates)
+        // --- 5. Geometry (every triangle primitive of every mesh) ---
+        List<float[]> vertices = new ArrayList<>();
         List<float[]> uvs = new ArrayList<>();
-        if (primitive.getAsJsonObject("attributes").has("TEXCOORD_0")) {
-            int uvIdx = primitive.getAsJsonObject("attributes").get("TEXCOORD_0").getAsInt();
-            uvs = extractVec2(gltf, buffer, binStart, uvIdx);
+        List<int[]> faces = new ArrayList<>();
+        boolean allHaveUV = true;
+
+        JsonArray meshes = gltf.has("meshes") ? gltf.getAsJsonArray("meshes") : new JsonArray();
+        for (JsonElement meshEl : meshes) {
+            JsonArray primitives = meshEl.getAsJsonObject().getAsJsonArray("primitives");
+            if (primitives == null) continue;
+
+            for (JsonElement primEl : primitives) {
+                JsonObject primitive = primEl.getAsJsonObject();
+                int mode = primitive.has("mode") ? primitive.get("mode").getAsInt() : MODE_TRIANGLES;
+                if (mode != MODE_TRIANGLES) continue; // points / lines cannot be voxelized as surfaces
+
+                JsonObject attributes = primitive.getAsJsonObject("attributes");
+                if (attributes == null || !attributes.has("POSITION")) continue;
+
+                int base = vertices.size();
+                List<float[]> primVerts = readAccessor(gltf, glbBytes, binStart, attributes.get("POSITION").getAsInt());
+                vertices.addAll(primVerts);
+
+                if (attributes.has("TEXCOORD_0")) {
+                    List<float[]> primUVs = readAccessor(gltf, glbBytes, binStart, attributes.get("TEXCOORD_0").getAsInt());
+                    // keep UVs aligned 1:1 with vertices
+                    for (int i = 0; i < primVerts.size(); i++) {
+                        uvs.add(i < primUVs.size() ? primUVs.get(i) : new float[]{0f, 0f});
+                    }
+                } else {
+                    allHaveUV = false;
+                    for (int i = 0; i < primVerts.size(); i++) uvs.add(new float[]{0f, 0f});
+                }
+
+                if (primitive.has("indices")) {
+                    int[] idx = readIndices(gltf, glbBytes, binStart, primitive.get("indices").getAsInt());
+                    for (int i = 0; i + 2 < idx.length; i += 3) {
+                        faces.add(new int[]{base + idx[i], base + idx[i + 1], base + idx[i + 2]});
+                    }
+                } else {
+                    for (int i = 0; i + 2 < primVerts.size(); i += 3) {
+                        faces.add(new int[]{base + i, base + i + 1, base + i + 2});
+                    }
+                }
+            }
         }
 
-        // --- 6. MTL Writing (Material File) ---
-        String mtlFilename = outputObjFile.getName().replace(".obj", ".mtl");
+        if (vertices.isEmpty() || faces.isEmpty()) {
+            throw new IOException("The AI model contains no triangles (empty generation). Try another prompt.");
+        }
+
+        boolean writeUV = textureFilename != null && allHaveUV;
+
+        // --- 6. MTL ---
+        String mtlFilename = baseName + ".mtl";
         if (textureFilename != null) {
-            File mtlFile = new File(outputObjFile.getParent(), mtlFilename);
-            try (FileWriter w = new FileWriter(mtlFile)) {
+            try (Writer w = newWriter(new File(outDir, mtlFilename))) {
                 w.write("newmtl default_ai\n");
                 w.write("Kd 1.0 1.0 1.0\n");
                 w.write("map_Kd " + textureFilename + "\n");
             }
         }
 
-        // --- 7. OBJ Writing ---
-        try (FileWriter writer = new FileWriter(outputObjFile)) {
+        // --- 7. OBJ ---
+        try (Writer writer = newWriter(outputObjFile)) {
             writer.write("# Nvidia Trellis via McTo3D\n");
             if (textureFilename != null) writer.write("mtllib " + mtlFilename + "\n");
 
-            // Vertices (v)
-            for (float[] v : vertices) writer.write(String.format("v %f %f %f\n", v[0], v[1], v[2]));
-
-            // Texture Coords (vt)
-            // Y inversion is often necessary for OBJ format
-            for (float[] uv : uvs) writer.write(String.format("vt %f %f\n", uv[0], 1.0f - uv[1]));
-
-            // Faces (f v/vt/vn)
-            writer.write("usemtl default_ai\n");
-            boolean hasUV = !uvs.isEmpty();
-
-            for (int[] f : faces) {
-                // OBJ indices start at 1, not 0
-                int a = f[0] + 1;
-                int b = f[1] + 1;
-                int c = f[2] + 1;
-                if (hasUV) {
-                    // f v/vt v/vt v/vt
-                    writer.write(String.format("f %d/%d %d/%d %d/%d\n", a, a, b, b, c, c));
-                } else {
-                    writer.write(String.format("f %d %d %d\n", a, b, c));
+            // Locale.ROOT: always "0.123", never "0,123"
+            for (float[] v : vertices) {
+                writer.write(String.format(Locale.ROOT, "v %.6f %.6f %.6f\n", v[0], v[1], v[2]));
+            }
+            if (writeUV) {
+                // OBJ V axis points up, glTF V axis points down
+                for (float[] uv : uvs) {
+                    writer.write(String.format(Locale.ROOT, "vt %.6f %.6f\n", uv[0], 1.0f - uv[1]));
                 }
+            }
+
+            if (textureFilename != null) writer.write("usemtl default_ai\n");
+
+            StringBuilder sb = new StringBuilder(32);
+            for (int[] f : faces) {
+                int a = f[0] + 1, b = f[1] + 1, c = f[2] + 1; // OBJ indices start at 1
+                sb.setLength(0);
+                if (writeUV) {
+                    sb.append("f ").append(a).append('/').append(a)
+                      .append(' ').append(b).append('/').append(b)
+                      .append(' ').append(c).append('/').append(c).append('\n');
+                } else {
+                    sb.append("f ").append(a).append(' ').append(b).append(' ').append(c).append('\n');
+                }
+                writer.write(sb.toString());
             }
         }
 
+        System.out.println("[McTo3D] GLB converted: " + vertices.size() + " vertices, " + faces.size() + " triangles.");
         return outputObjFile;
     }
 
-    // --- Extraction Helpers ---
+    // ------------------------------------------------------------------
+    // Accessors
+    // ------------------------------------------------------------------
 
-    private static byte[] extractBufferView(JsonObject gltf, ByteBuffer buffer, int binStart, int bufferViewIdx) {
-        JsonObject bufferView = gltf.getAsJsonArray("bufferViews").get(bufferViewIdx).getAsJsonObject();
-        int byteOffset = bufferView.get("byteOffset").getAsInt();
-        int byteLength = bufferView.get("byteLength").getAsInt();
-        byte[] data = new byte[byteLength];
-        buffer.position(binStart + byteOffset);
-        buffer.get(data);
+    /** Reads a VEC2 / VEC3 / VEC4 / SCALAR accessor as floats (normalized integers are converted to 0..1). */
+    private static List<float[]> readAccessor(JsonObject gltf, byte[] glb, int binStart, int accessorIdx) throws IOException {
+        JsonObject accessor = gltf.getAsJsonArray("accessors").get(accessorIdx).getAsJsonObject();
+        int count = accessor.get("count").getAsInt();
+        int componentType = accessor.get("componentType").getAsInt();
+        int components = componentCount(accessor.get("type").getAsString());
+        boolean normalized = accessor.has("normalized") && accessor.get("normalized").getAsBoolean();
+
+        List<float[]> out = new ArrayList<>(count);
+        if (count <= 0) return out;
+        if (!accessor.has("bufferView")) {
+            // glTF allows accessors with no bufferView: all zeros
+            for (int i = 0; i < count; i++) out.add(new float[components]);
+            return out;
+        }
+
+        JsonObject bufferView = getBufferView(gltf, accessor.get("bufferView").getAsInt());
+        int compSize = componentSize(componentType);
+        int elementSize = compSize * components;
+        int stride = optInt(bufferView, "byteStride", 0);
+        if (stride == 0) stride = elementSize;
+
+        int start = binStart + optInt(bufferView, "byteOffset", 0) + optInt(accessor, "byteOffset", 0);
+        checkRange(glb, start, stride * (long) (count - 1) + elementSize);
+
+        ByteBuffer bb = ByteBuffer.wrap(glb).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < count; i++) {
+            int pos = start + i * stride;
+            float[] vec = new float[components];
+            for (int k = 0; k < components; k++) {
+                vec[k] = readComponent(bb, pos + k * compSize, componentType, normalized);
+            }
+            out.add(vec);
+        }
+        return out;
+    }
+
+    private static int[] readIndices(JsonObject gltf, byte[] glb, int binStart, int accessorIdx) throws IOException {
+        JsonObject accessor = gltf.getAsJsonArray("accessors").get(accessorIdx).getAsJsonObject();
+        int count = accessor.get("count").getAsInt();
+        int componentType = accessor.get("componentType").getAsInt();
+        if (count <= 0 || !accessor.has("bufferView")) return new int[0];
+
+        JsonObject bufferView = getBufferView(gltf, accessor.get("bufferView").getAsInt());
+        int compSize = componentSize(componentType);
+        int stride = optInt(bufferView, "byteStride", 0);
+        if (stride == 0) stride = compSize;
+        int start = binStart + optInt(bufferView, "byteOffset", 0) + optInt(accessor, "byteOffset", 0);
+        checkRange(glb, start, stride * (long) (count - 1) + compSize);
+
+        ByteBuffer bb = ByteBuffer.wrap(glb).order(ByteOrder.LITTLE_ENDIAN);
+        int[] out = new int[count];
+        for (int i = 0; i < count; i++) {
+            int pos = start + i * stride;
+            switch (componentType) {
+                case TYPE_UNSIGNED_BYTE -> out[i] = bb.get(pos) & 0xFF;
+                case TYPE_UNSIGNED_SHORT -> out[i] = bb.getShort(pos) & 0xFFFF;
+                case TYPE_UNSIGNED_INT -> out[i] = bb.getInt(pos);
+                default -> throw new IOException("Unsupported index type: " + componentType);
+            }
+        }
+        return out;
+    }
+
+    private static float readComponent(ByteBuffer bb, int pos, int type, boolean normalized) throws IOException {
+        switch (type) {
+            case TYPE_FLOAT:
+                return bb.getFloat(pos);
+            case TYPE_UNSIGNED_BYTE: {
+                int v = bb.get(pos) & 0xFF;
+                return normalized ? v / 255f : v;
+            }
+            case TYPE_BYTE: {
+                int v = bb.get(pos);
+                return normalized ? Math.max(v / 127f, -1f) : v;
+            }
+            case TYPE_UNSIGNED_SHORT: {
+                int v = bb.getShort(pos) & 0xFFFF;
+                return normalized ? v / 65535f : v;
+            }
+            case TYPE_SHORT: {
+                int v = bb.getShort(pos);
+                return normalized ? Math.max(v / 32767f, -1f) : v;
+            }
+            case TYPE_UNSIGNED_INT:
+                return (float) (bb.getInt(pos) & 0xFFFFFFFFL);
+            default:
+                throw new IOException("Unsupported component type: " + type);
+        }
+    }
+
+    private static byte[] readBufferView(JsonObject gltf, byte[] glb, int binStart, int bufferViewIdx) throws IOException {
+        JsonObject bufferView = getBufferView(gltf, bufferViewIdx);
+        int start = binStart + optInt(bufferView, "byteOffset", 0);
+        int length = bufferView.get("byteLength").getAsInt();
+        checkRange(glb, start, length);
+        byte[] data = new byte[length];
+        System.arraycopy(glb, start, data, 0, length);
         return data;
     }
 
-    private static List<float[]> extractVec3(JsonObject gltf, ByteBuffer buffer, int binStart, int accessorIdx) {
-        return extractFloats(gltf, buffer, binStart, accessorIdx, 3);
+    // ------------------------------------------------------------------
+    // Helpers
+    // ------------------------------------------------------------------
+
+    private static JsonObject getBufferView(JsonObject gltf, int idx) {
+        return gltf.getAsJsonArray("bufferViews").get(idx).getAsJsonObject();
     }
 
-    private static List<float[]> extractVec2(JsonObject gltf, ByteBuffer buffer, int binStart, int accessorIdx) {
-        return extractFloats(gltf, buffer, binStart, accessorIdx, 2);
+    private static int optInt(JsonObject obj, String key, int def) {
+        return obj.has(key) && !obj.get(key).isJsonNull() ? obj.get(key).getAsInt() : def;
     }
 
-    private static List<float[]> extractFloats(JsonObject gltf, ByteBuffer buffer, int binStart, int accessorIdx, int componentCount) {
-        JsonObject accessor = gltf.getAsJsonArray("accessors").get(accessorIdx).getAsJsonObject();
-        int bufferViewIdx = accessor.get("bufferView").getAsInt();
-        int count = accessor.get("count").getAsInt();
-        JsonObject bufferView = gltf.getAsJsonArray("bufferViews").get(bufferViewIdx).getAsJsonObject();
-        int byteOffset = bufferView.get("byteOffset").getAsInt();
+    private static int componentCount(String type) throws IOException {
+        return switch (type) {
+            case "SCALAR" -> 1;
+            case "VEC2" -> 2;
+            case "VEC3" -> 3;
+            case "VEC4" -> 4;
+            default -> throw new IOException("Unsupported accessor type: " + type);
+        };
+    }
 
-        buffer.position(binStart + byteOffset);
-        List<float[]> list = new ArrayList<>();
-        for (int i = 0; i < count; i++) {
-            float[] vec = new float[componentCount];
-            for (int k = 0; k < componentCount; k++) vec[k] = buffer.getFloat();
-            list.add(vec);
+    private static int componentSize(int type) throws IOException {
+        return switch (type) {
+            case TYPE_BYTE, TYPE_UNSIGNED_BYTE -> 1;
+            case TYPE_SHORT, TYPE_UNSIGNED_SHORT -> 2;
+            case TYPE_UNSIGNED_INT, TYPE_FLOAT -> 4;
+            default -> throw new IOException("Unsupported component type: " + type);
+        };
+    }
+
+    private static void checkRange(byte[] glb, int start, long length) throws IOException {
+        if (start < 0 || length < 0 || start + length > glb.length) {
+            throw new IOException("The GLB is corrupted (data out of bounds).");
         }
-        return list;
     }
 
-    private static List<int[]> extractIndices(JsonObject gltf, ByteBuffer buffer, int binStart, int accessorIdx) {
-        JsonObject accessor = gltf.getAsJsonArray("accessors").get(accessorIdx).getAsJsonObject();
-        int bufferViewIdx = accessor.get("bufferView").getAsInt();
-        int count = accessor.get("count").getAsInt();
-        int compType = accessor.get("componentType").getAsInt();
-        JsonObject bufferView = gltf.getAsJsonArray("bufferViews").get(bufferViewIdx).getAsJsonObject();
-        int byteOffset = bufferView.get("byteOffset").getAsInt();
-
-        buffer.position(binStart + byteOffset);
-        List<int[]> list = new ArrayList<>();
-        for (int i = 0; i < count / 3; i++) {
-            int a = readInt(buffer, compType);
-            int b = readInt(buffer, compType);
-            int c = readInt(buffer, compType);
-            list.add(new int[]{a, b, c});
+    private static void rejectUnsupportedExtensions(JsonObject gltf) throws IOException {
+        if (!gltf.has("extensionsRequired")) return;
+        for (JsonElement ext : gltf.getAsJsonArray("extensionsRequired")) {
+            String name = ext.getAsString();
+            if (name.equals("KHR_draco_mesh_compression") || name.equals("EXT_meshopt_compression")) {
+                throw new IOException("This GLB is compressed (" + name + "), which McTo3D does not support yet.");
+            }
         }
-        return list;
     }
 
-    private static int readInt(ByteBuffer b, int type) {
-        if (type == 5123) return b.getShort() & 0xFFFF; // Unsigned Short
-        if (type == 5125) return b.getInt();            // Unsigned Int
-        return 0;
+    private static String detectImageExtension(String mimeType, byte[] bytes) {
+        if (mimeType.contains("png")) return ".png";
+        if (mimeType.contains("jpeg") || mimeType.contains("jpg")) return ".jpg";
+        if (bytes.length > 3 && (bytes[0] & 0xFF) == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G') return ".png";
+        if (bytes.length > 2 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8) return ".jpg";
+        return ".png";
+    }
+
+    private static void deleteOldTextures(File dir, String baseName) {
+        for (String ext : new String[]{".png", ".jpg", ".jpeg"}) {
+            File old = new File(dir, baseName + ext);
+            if (old.exists() && !old.delete()) {
+                System.err.println("[McTo3D] Could not delete old texture " + old.getName());
+            }
+        }
+    }
+
+    private static String stripExtension(String name) {
+        int dot = name.lastIndexOf('.');
+        return dot > 0 ? name.substring(0, dot) : name;
+    }
+
+    private static Writer newWriter(File file) throws IOException {
+        return new BufferedWriter(new OutputStreamWriter(new FileOutputStream(file), StandardCharsets.UTF_8));
     }
 }
